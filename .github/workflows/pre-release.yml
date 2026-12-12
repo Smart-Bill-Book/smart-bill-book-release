@@ -1,212 +1,252 @@
+
 name: Smart Bill Book Pre Release
 
 on:
-    workflow_dispatch:  # Allows manual triggering of the workflow
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-and-release:
     runs-on: windows-2022
 
     steps:
-      # Step 1: Check out the private repository code
-      - name: Check out private repository
-        uses: actions/checkout@v3
+      # 1. Checkout private repository
+      - name: Checkout private repository
+        uses: actions/checkout@v4
         with:
           repository: Smart-Bill-Book/smart-bill-book
           ref: development
-          # ref: feature/ai-agent
           token: ${{ secrets.RELEASE_TOKEN }}
           path: private-repo
 
-      # Step 2: Set up Flutter environment
-      - name: Set up Flutter
+      # 2. Install unzip (required by subosito/flutter-action)
+      - name: Install unzip
+        shell: pwsh
+        run: |
+          choco install unzip -y --no-progress
+
+          $unzip = Get-Command unzip -ErrorAction SilentlyContinue
+
+          if (-not $unzip) {
+            throw "unzip installation failed or unzip is not available in PATH"
+          }
+
+          Write-Host "unzip available at: $($unzip.Source)"
+
+      # 3. Setup Flutter
+      - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-            channel: stable
-            flutter-version: 3.44.0
-            working-directory: private-repo
+          channel: stable
+          flutter-version: '3.44.0'
+          cache: true
+          cache-key: windows-flutter
 
-      - name: Set up Java
-        uses: actions/setup-java@v2
+      - name: Verify Flutter
+        run: |
+          flutter --version
+          flutter doctor -v
+
+      # 4. Setup Java
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
-          java-version: 17
-          distribution: "temurin"
+          java-version: '17'
+          distribution: temurin
 
-      # - name: Set up Java
-      #   uses: actions/setup-java@v2
-      #   with:
-      #     java-version: 17
-      #     distribution: "temurin"
-
-
-      # Step 2.5: Configure Git for private dependencies
+      # 5. Configure Git for private dependencies
       - name: Configure Git for private dependencies
+        shell: pwsh
         run: |
           git config --global url."https://x-access-token:${{ secrets.RELEASE_TOKEN }}@github.com/".insteadOf "https://github.com/"
           git config --global --add url."https://x-access-token:${{ secrets.RELEASE_TOKEN }}@github.com/".insteadOf "git@github.com:"
 
-      # Step 3: Install dependencies
+      # 6. Install Flutter dependencies
       - name: Install dependencies
-        run: flutter pub get
         working-directory: private-repo
+        run: flutter pub get
 
+      # 7. Extract version and update prerelease version
       - name: Get version from pubspec.yaml
         shell: pwsh
         run: |
-          $pubspecContent = Get-Content "private-repo/pubspec.yaml" -Raw
-          $versionMatch = [regex]::Match($pubspecContent, 'version:\s*(\d+\.\d+\.\d+)\+(\d+)')
-          if ($versionMatch.Success) {
-              $versionNumber = $versionMatch.Groups[1].Value
-              $buildNumber = $versionMatch.Groups[2].Value
-              $version = "$versionNumber-pre"
-              echo "APP_VERSION=$version+$buildNumber" >> $env:GITHUB_ENV
-              
-              # Update pubspec.yaml with pre-release version
-              $newPubspecContent = $pubspecContent -replace 'version:\s*\d+\.\d+\.\d+\+\d+', "version: $version+$buildNumber"
-              Set-Content -Path "private-repo/pubspec.yaml" -Value $newPubspecContent
+          $pubspecPath = "private-repo/pubspec.yaml"
+          $pubspecContent = Get-Content $pubspecPath -Raw
 
-              # Update smart-store.iss with pre-release version
-              $issContent = Get-Content "private-repo/exe_generator/smart-store.iss" -Raw
-              $newIssContent = $issContent -replace '#define MyAppVersion.*', "#define MyAppVersion `"$version`""
-              Set-Content -Path "private-repo/exe_generator/smart-store.iss" -Value $newIssContent
+          $versionMatch = [regex]::Match(
+            $pubspecContent,
+            '(?m)^version:\s*(\d+\.\d+\.\d+)\+(\d+)\s*$'
+          )
 
-              Write-Host "Extracted version: $version"
-          } else {
-              Write-Host "Failed to extract version from pubspec.yaml"
-              exit 1
+          if (-not $versionMatch.Success) {
+            throw "Failed to extract version from pubspec.yaml"
           }
-      # Updated step: Extract release notes from CHANGELOG-pre.md
+
+          $versionNumber = $versionMatch.Groups[1].Value
+          $buildNumber = $versionMatch.Groups[2].Value
+
+          $preReleaseVersion = "$versionNumber-pre"
+          $fullVersion = "$preReleaseVersion+$buildNumber"
+
+          "APP_VERSION=$fullVersion" >> $env:GITHUB_ENV
+
+          # Update pubspec.yaml
+          $newPubspecContent = $pubspecContent -replace `
+            '(?m)^version:\s*\d+\.\d+\.\d+\+\d+', `
+            "version: $fullVersion"
+
+          Set-Content -Path $pubspecPath -Value $newPubspecContent
+
+          # Update Inno Setup version
+          $issPath = "private-repo/exe_generator/smart-store.iss"
+          $issContent = Get-Content $issPath -Raw
+
+          $issContent = $issContent -replace `
+            '(?m)^#define MyAppVersion.*$', `
+            "#define MyAppVersion `"$preReleaseVersion`""
+
+          Set-Content -Path $issPath -Value $issContent
+
+          Write-Host "Pre-release version: $fullVersion"
+
+      # 8. Extract release notes
       - name: Extract release notes
         shell: pwsh
         run: |
-          $changelogContent = Get-Content "private-repo/CHANGELOG-pre.md" -Raw
-          $version = $env:APP_VERSION
-          $buildNumber = $env:GITHUB_RUN_NUMBER
-          
-          # Create the full version string with build number
-          $fullVersion = "$version+$buildNumber"
-          
-          # Extract content between version headers
-          $pattern = "## \[$fullVersion\].*?\n(.*?)(?=\n## \[|$)"
-          $releaseNotes = [regex]::Match($changelogContent, $pattern, [System.Text.RegularExpressions.RegexOptions]::Singleline)
-          
+          $changelogPath = "private-repo/CHANGELOG-pre.md"
+          $changelogContent = Get-Content $changelogPath -Raw
+
+          $fullVersion = $env:APP_VERSION
+          $escapedVersion = [regex]::Escape($fullVersion)
+
+          $pattern = "(?ms)^##\s+\[$escapedVersion\].*?\r?\n(.*?)(?=^##\s+\[|\z)"
+
+          $releaseNotes = [regex]::Match($changelogContent, $pattern)
+
           if ($releaseNotes.Success) {
-              $notes = $releaseNotes.Groups[1].Value.Trim()
-              echo "RELEASE_NOTES<<EOF" >> $env:GITHUB_ENV
-              echo "$notes" >> $env:GITHUB_ENV
-              echo "EOF" >> $env:GITHUB_ENV
-              Write-Host "Extracted release notes for version $fullVersion"
+            $notes = $releaseNotes.Groups[1].Value.Trim()
           } else {
-              Write-Host "No release notes found for version $fullVersion"
-              echo "RELEASE_NOTES=Bug Fixes and Improvements." >> $env:GITHUB_ENV
+            $notes = "Bug Fixes and Improvements."
+            Write-Host "No release notes found for $fullVersion"
           }
-    
 
-      # Step 3.5: Running Build Runner
+          "RELEASE_NOTES<<EOF" >> $env:GITHUB_ENV
+          $notes >> $env:GITHUB_ENV
+          "EOF" >> $env:GITHUB_ENV
+
+          Write-Host "Release notes extracted."
+
+      # 9. Generate Dart files
       - name: Dart Build Runner
-        run: dart pub run build_runner build --delete-conflicting-outputs
         working-directory: private-repo
+        run: dart run build_runner build --delete-conflicting-outputs
 
-      # Step 4: Build APK artifacts
-      # - name: Build Flutter APK
-      #   run: flutter build apk --release --dart-define-from-file flavors/smart_store/production.json
-      #   working-directory: private-repo
+      # ------------------------------------------
+      # 10. Build Windows EXE
+      # ------------------------------------------
 
-      # Step 5: Check out the release repository
-      # - name: Check out release repository
-      #   uses: actions/checkout@v3
-      #   with:
-      #     repository: Smart-Bill-Book/smart-bill-book-release
-      #     token: ${{ secrets.RELEASE_TOKEN }}
-      #     path: release-repo
-
-      # Step 6: Copy build artifacts to release repository
-      # - name: Copy APK to release repository
-      #   run: cp private-repo/build/app/outputs/flutter-apk/app-release.apk release-repo/
-
-      # Step 7: Create a new release in the release repository
-      # - name: Push APK to releases
-      #   uses: ncipollo/release-action@v1
-      #   with:
-      #       artifacts: "release-repo/app-release.apk"
-      #       tag: v0.0.${{ github.run_number }}
-      #       token: ${{secrets.WORKFLOW_RELEASE_TOKEN}}
-      #       commit: main
-      #       replacesArtifacts: false
-      #       allowUpdates: true
-      #   env:
-      #     GITHUB_TOKEN: ${{ secrets.WORKFLOW_RELEASE_TOKEN }}
-
-      - name: Build Flutter EXE
-        run: flutter build windows --release --verbose --dart-define-from-file flavors/smart_store/pre-production.json
+      - name: Build Flutter Windows
         working-directory: private-repo
+        run: |
+          flutter build windows --release --verbose `
+            --dart-define-from-file flavors/smart_store/pre-production.json
 
-      - name: Copy SQLITE File to windows build folder
-        run: cp private-repo/pipeline_configs/sqlite3.dll private-repo/build/windows/x64/runner/Release
+      # Copy SQLite DLL
+      - name: Copy SQLite DLL
+        shell: pwsh
+        run: |
+          $source = "private-repo/pipeline_configs/sqlite3.dll"
+          $destination = "private-repo/build/windows/x64/runner/Release"
 
+          if (-not (Test-Path $source)) {
+            throw "SQLite DLL not found: $source"
+          }
+
+          if (-not (Test-Path $destination)) {
+            throw "Windows build output not found: $destination"
+          }
+
+          Copy-Item $source -Destination $destination -Force
+
+      # 11. Install Inno Setup
       - name: Install Inno Setup
-        run: |
-            choco install innosetup
-        shell: powershell
-        
-      - name: Compile Setup
-        run: |
-            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "private-repo/exe_generator/smart-store.iss"
-        shell: cmd
-
-      # - name: Compile .ISS to .EXE Installer
-      #   uses: Minionguyjpro/Inno-Setup-Action@v1.2.2
-      #   with:
-      #       path: private-repo/exe_generator/smart-store.iss
-      #       options: /O+
-
-      - name: Copy Windows Build Zip to release repository
         shell: pwsh
         run: |
-          $source = Join-Path -Path "${{ github.workspace }}" -ChildPath "private-repo/exe_generator/Output/smart-bill-book.exe"
-          $destination = Join-Path -Path "${{ github.workspace }}" -ChildPath "/"
-          Write-Host "Source Path: $source"
-          Write-Host "Destination Path: $destination"
-          Copy-Item -Path $source -Destination $destination
-          
-      - name: Push Windows EXE to releases
-        uses: ncipollo/release-action@v1
-        with:
-            artifacts: "smart-bill-book.exe"
-            tag: v${{ env.APP_VERSION }}
-            token: ${{secrets.WORKFLOW_RELEASE_TOKEN}}
-            commit: main
-            replacesArtifacts: false
-            allowUpdates: true
-            prerelease: true
-            body: ${{ env.RELEASE_NOTES }}
-        env:
-            GITHUB_TOKEN: ${{ secrets.WORKFLOW_RELEASE_TOKEN }}
-    
+          choco install innosetup -y --no-progress
+
+      # 12. Compile installer
+      - name: Compile Windows Installer
+        shell: pwsh
+        run: |
+          $compiler = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          $script = "private-repo/exe_generator/smart-store.iss"
+
+          if (-not (Test-Path $compiler)) {
+            throw "Inno Setup compiler not found"
+          }
+
+          & $compiler $script
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compilation failed"
+          }
+
+      # 13. Copy Windows EXE
+      - name: Copy Windows EXE
+        shell: pwsh
+        run: |
+          $source = "private-repo/exe_generator/Output/smart-bill-book.exe"
+          $destination = Join-Path $env:GITHUB_WORKSPACE "smart-bill-book.exe"
+
+          if (-not (Test-Path $source)) {
+            throw "Windows installer not found: $source"
+          }
+
+          Copy-Item $source $destination -Force
+
+          Write-Host "Windows EXE copied successfully."
+
+      # ------------------------------------------
+      # 14. Build Android APK
+      # ------------------------------------------
+
       - name: Build Flutter APK
-        run: flutter build apk --release --verbose --dart-define-from-file flavors/smart_store/pre-production.json
         working-directory: private-repo
+        run: |
+          flutter build apk --release --verbose `
+            --dart-define-from-file flavors/smart_store/pre-production.json
 
-      - name: Copy APK to release repository
+      # 15. Copy APK
+      - name: Copy Android APK
         shell: pwsh
         run: |
-          $source = Join-Path -Path "${{ github.workspace }}" -ChildPath "private-repo/build/app/outputs/flutter-apk/app-release.apk"
-          $destination = Join-Path -Path "${{ github.workspace }}" -ChildPath "/"
-          Write-Host "Source Path: $source"
-          Write-Host "Destination Path: $destination"
-          Copy-Item -Path $source -Destination $destination
-          
-      - name: Push APK to releases
+          $source = "private-repo/build/app/outputs/flutter-apk/app-release.apk"
+          $destination = Join-Path $env:GITHUB_WORKSPACE "app-release.apk"
+
+          if (-not (Test-Path $source)) {
+            throw "APK not found: $source"
+          }
+
+          Copy-Item $source $destination -Force
+
+          Write-Host "APK copied successfully."
+
+      # ------------------------------------------
+      # 16. Publish both artifacts
+      # ------------------------------------------
+
+      - name: Publish Pre-release
         uses: ncipollo/release-action@v1
         with:
-            artifacts: "app-release.apk"
-            tag: v${{ env.APP_VERSION }}
-            token: ${{secrets.WORKFLOW_RELEASE_TOKEN}}
-            commit: main
-            replacesArtifacts: false
-            allowUpdates: true
-            prerelease: true
-            body: ${{ env.RELEASE_NOTES }}
-        env:
-            GITHUB_TOKEN: ${{ secrets.WORKFLOW_RELEASE_TOKEN }}
-    
+          artifacts: |
+            smart-bill-book.exe
+            app-release.apk
+          tag: v${{ env.APP_VERSION }}
+          token: ${{ secrets.WORKFLOW_RELEASE_TOKEN }}
+          commit: main
+          replacesArtifacts: true
+          allowUpdates: true
+          prerelease: true
+          body: ${{ env.RELEASE_NOTES }}
